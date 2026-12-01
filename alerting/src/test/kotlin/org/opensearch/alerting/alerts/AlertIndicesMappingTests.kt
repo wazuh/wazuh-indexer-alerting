@@ -10,6 +10,7 @@ import org.opensearch.common.xcontent.XContentHelper
 import org.opensearch.common.xcontent.XContentType
 import org.opensearch.test.OpenSearchTestCase
 import java.security.MessageDigest
+import java.util.Locale
 
 /**
  * Monitors update the mapping of an existing alert or finding index only when its schema version is older, or when it
@@ -41,7 +42,7 @@ class AlertIndicesMappingTests : OpenSearchTestCase() {
     private fun contentHash(mapping: String): String {
         val content = XContentHelper.convertToMap(XContentType.JSON.xContent(), mapping, false) - "_meta"
         val digest = MessageDigest.getInstance("SHA-256").digest(canonical(content).toByteArray())
-        return digest.joinToString("") { "%02x".format(it) }
+        return digest.joinToString("") { "%02x".format(Locale.ROOT, it) }
     }
 
     /** Strings are quoted, so that `true` and `"true"`, or `["a,b"]` and `["a","b"]`, do not give the same text. */
