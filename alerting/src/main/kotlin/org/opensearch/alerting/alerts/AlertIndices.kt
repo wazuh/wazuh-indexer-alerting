@@ -415,11 +415,19 @@ class AlertIndices(
         val clusterState = clusterService.state()
         var targetIndex = index
         if (alias) {
-            targetIndex = IndexUtils.getIndexNameWithAlias(clusterState, index)
+            targetIndex = IndexUtils.getWriteIndexNameWithAlias(clusterState, index)
         }
 
         // TODO call getMapping and compare actual mappings here instead of this
         if (targetIndex == IndexUtils.lastUpdatedAlertHistoryIndex || targetIndex == IndexUtils.lastUpdatedFindingHistoryIndex) {
+            return
+        }
+
+        // Monitors call this on every run: an index that already has the mapping is left alone.
+        val indexMetadata = clusterState.metadata.index(targetIndex)
+        if (indexMetadata != null && !IndexUtils.shouldUpdateIndexMapping(indexMetadata, mapping)) {
+            logger.debug("Index mapping of $targetIndex is up to date")
+            setIndexUpdateFlag(index, targetIndex)
             return
         }
 

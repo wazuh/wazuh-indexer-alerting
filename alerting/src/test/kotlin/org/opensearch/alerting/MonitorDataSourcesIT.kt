@@ -9,6 +9,7 @@ import org.junit.Assert
 import org.opensearch.action.DocWriteRequest
 import org.opensearch.action.admin.cluster.state.ClusterStateRequest
 import org.opensearch.action.admin.indices.alias.Alias
+import org.opensearch.action.admin.indices.alias.IndicesAliasesRequest
 import org.opensearch.action.admin.indices.close.CloseIndexRequest
 import org.opensearch.action.admin.indices.create.CreateIndexRequest
 import org.opensearch.action.admin.indices.delete.DeleteIndexRequest
@@ -34,6 +35,7 @@ import org.opensearch.alerting.settings.AlertingSettings
 import org.opensearch.alerting.transport.AlertingSingleNodeTestCase
 import org.opensearch.alerting.util.DocLevelMonitorQueries
 import org.opensearch.alerting.util.DocLevelMonitorQueries.Companion.INDEX_PATTERN_SUFFIX
+import org.opensearch.alerting.util.IndexUtils
 import org.opensearch.alerting.workflow.CompositeWorkflowRunner
 import org.opensearch.cluster.metadata.IndexMetadata
 import org.opensearch.cluster.metadata.Metadata
@@ -41,6 +43,7 @@ import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.settings.Settings
 import org.opensearch.common.unit.TimeValue
 import org.opensearch.common.xcontent.LoggingDeprecationHandler
+import org.opensearch.common.xcontent.XContentFactory
 import org.opensearch.common.xcontent.XContentHelper
 import org.opensearch.common.xcontent.XContentType
 import org.opensearch.commons.alerting.action.AcknowledgeAlertRequest
@@ -6779,6 +6782,150 @@ class MonitorDataSourcesIT : AlertingSingleNodeTestCase() {
         assertAutoExpandReplicas(clusterMetadata(), listOf(LockService.LOCK_INDEX_NAME))
     }
 
+    fun `test a run does not update the mapping of a custom alert index that is up to date`() {
+        val alertsIndex = ".opensearch-sap-mapping-current-alerts"
+        val monitor = createMonitor(docLevelMonitor(DataSources(alertsIndex = alertsIndex)))!!
+        executeMonitor(monitor.monitor, monitor.id, false)
+        markMapping(alertsIndex, IndexUtils.alertIndexSchemaVersion)
+
+        val run = executeMonitor(monitor.monitor, monitor.id, false)!!
+
+        assertNull("The run failed", run.monitorRunResult.error)
+        assertEquals("A run updated a mapping that was up to date", "marked", mappingMeta(alertsIndex)[PROBE])
+    }
+
+    fun `test a run updates the mapping of a custom alert index with an older schema version`() {
+        val alertsIndex = ".opensearch-sap-mapping-older-alerts"
+        createAlertIndexWithoutWorkflowName(alertsIndex, IndexUtils.alertIndexSchemaVersion - 1)
+        val monitor = createMonitor(docLevelMonitor(DataSources(alertsIndex = alertsIndex)))!!
+
+        val run = executeMonitor(monitor.monitor, monitor.id, false)!!
+
+        assertNull("The run failed", run.monitorRunResult.error)
+        val mappings = indexMappings(alertsIndex)
+        val meta = mappings["_meta"] as kotlin.collections.Map<*, *>
+        assertNull("A run did not update the mapping", meta[PROBE])
+        assertEquals(IndexUtils.alertIndexSchemaVersion, meta["schema_version"])
+        assertEquals("The mapping update did not add the missing field", WORKFLOW_NAME_MAPPING, workflowNameMapping(mappings))
+    }
+
+    fun `test a run updates the mapping of a custom alert index that lacks a field of its schema version`() {
+        val alertsIndex = ".opensearch-sap-mapping-missing-field-alerts"
+        createAlertIndexWithoutWorkflowName(alertsIndex, IndexUtils.alertIndexSchemaVersion)
+        val monitor = createMonitor(docLevelMonitor(DataSources(alertsIndex = alertsIndex)))!!
+
+        val run = executeMonitor(monitor.monitor, monitor.id, false)!!
+
+        assertNull("The run failed", run.monitorRunResult.error)
+        val mappings = indexMappings(alertsIndex)
+        assertNull("A run did not update the mapping", (mappings["_meta"] as kotlin.collections.Map<*, *>)[PROBE])
+        assertEquals("The mapping update did not add the missing field", WORKFLOW_NAME_MAPPING, workflowNameMapping(mappings))
+    }
+
+    fun `test a run checks the mapping of the write index of a custom alert history alias`() {
+        val historyAlias = ".opensearch-sap-mapping-history-alerts-history"
+        val monitor = createMonitor(
+            docLevelMonitor(
+                DataSources(
+                    alertsIndex = ".opensearch-sap-mapping-history-alerts",
+                    alertsHistoryIndex = historyAlias,
+                    alertsHistoryIndexPattern = "<.opensearch-sap-mapping-history-alerts-history-{now/d}-1>"
+                )
+            )
+        )!!
+        executeMonitor(monitor.monitor, monitor.id, false)
+        val writeIndex = clusterMetadata().indicesLookup[historyAlias]!!.writeIndex!!.index.name
+        markMapping(writeIndex, IndexUtils.alertIndexSchemaVersion)
+
+        executeMonitor(monitor.monitor, monitor.id, false)
+        assertEquals("A run updated a mapping that was up to date", "marked", mappingMeta(writeIndex)[PROBE])
+
+        markMapping(writeIndex, IndexUtils.alertIndexSchemaVersion - 1)
+        executeMonitor(monitor.monitor, monitor.id, false)
+        val meta = mappingMeta(writeIndex)
+        assertNull("A run did not update the mapping", meta[PROBE])
+        assertEquals(IndexUtils.alertIndexSchemaVersion, meta["schema_version"])
+    }
+
+    fun `test a run updates the write index of a custom alert history alias that holds several indices`() {
+        val historyAlias = ".opensearch-sap-mapping-writer-alerts-history"
+        val monitor = createMonitor(
+            docLevelMonitor(
+                DataSources(
+                    alertsIndex = ".opensearch-sap-mapping-writer-alerts",
+                    alertsHistoryIndex = historyAlias,
+                    alertsHistoryIndexPattern = "<.opensearch-sap-mapping-writer-alerts-history-{now/d}-1>"
+                )
+            )
+        )!!
+        executeMonitor(monitor.monitor, monitor.id, false)
+        val created = clusterMetadata().indicesLookup[historyAlias]!!.indices.single().index.name
+        val other = "$historyAlias-other"
+        client().admin().indices().prepareCreate(other).setMapping(AlertIndices.alertMapping()).get()
+        // The indices of a cluster state are not ordered: make the write index the one the first match does not find.
+        setWriteIndex(historyAlias, write = created, other = other)
+        val first = IndexUtils.getIndexNameWithAlias(client().admin().cluster().prepareState().get().state, historyAlias)
+        val writeIndex = if (first == created) other else created
+        setWriteIndex(historyAlias, write = writeIndex, other = first)
+        markMapping(first, IndexUtils.alertIndexSchemaVersion - 1)
+        markMapping(writeIndex, IndexUtils.alertIndexSchemaVersion - 1)
+
+        executeMonitor(monitor.monitor, monitor.id, false)
+
+        assertNull("A run did not update the mapping of the write index", mappingMeta(writeIndex)[PROBE])
+        assertEquals("A run updated an index the alias does not write to", "marked", mappingMeta(first)[PROBE])
+
+        // Once the write index is up to date, the next run leaves it alone.
+        markMapping(writeIndex, IndexUtils.alertIndexSchemaVersion)
+        val run = executeMonitor(monitor.monitor, monitor.id, false)!!
+        assertNull("The run failed", run.monitorRunResult.error)
+        assertEquals("A run updated a write index that was up to date", "marked", mappingMeta(writeIndex)[PROBE])
+    }
+
+    /** Creates [index] with the alert mapping without `workflow_name`, at [schemaVersion] and with a probe. */
+    private fun createAlertIndexWithoutWorkflowName(index: String, schemaVersion: Int) {
+        val mapping = XContentHelper.convertToMap(XContentType.JSON.xContent(), AlertIndices.alertMapping(), false).toMutableMap()
+        mapping["_meta"] = mapOf("schema_version" to schemaVersion, PROBE to "marked")
+        @Suppress("UNCHECKED_CAST")
+        mapping["properties"] = (mapping["properties"] as kotlin.collections.Map<String, Any>) - "workflow_name"
+        client().admin().indices().prepareCreate(index).setMapping(XContentFactory.jsonBuilder().map(mapping)).get()
+    }
+
+    private fun workflowNameMapping(mappings: kotlin.collections.Map<String, Any>): Any? =
+        (mappings["properties"] as kotlin.collections.Map<*, *>)["workflow_name"]
+
+    private fun setWriteIndex(alias: String, write: String, other: String) {
+        client().admin().indices().aliases(
+            IndicesAliasesRequest()
+                .addAliasAction(IndicesAliasesRequest.AliasActions.add().index(write).alias(alias).writeIndex(true))
+                .addAliasAction(IndicesAliasesRequest.AliasActions.add().index(other).alias(alias).writeIndex(false))
+        ).get()
+    }
+
+    private fun docLevelMonitor(dataSources: DataSources): Monitor {
+        val docQuery = DocLevelQuery(query = "test_field:\"us-west-2\"", name = "3", fields = listOf())
+        return randomDocumentLevelMonitor(
+            inputs = listOf(DocLevelMonitorInput("description", listOf(index), listOf(docQuery))),
+            triggers = listOf(randomDocumentLevelTrigger(condition = ALWAYS_RUN)),
+            dataSources = dataSources
+        )
+    }
+
+    /**
+     * Sets the `_meta` of [index] to [schemaVersion] and a probe. A mapping update from a run sends the whole mapping file,
+     * whose `_meta` replaces this one, so the probe tells whether a run updated the mapping.
+     */
+    private fun markMapping(index: String, schemaVersion: Int) {
+        client().admin().indices().preparePutMapping(index)
+            .setSource("""{ "_meta": { "schema_version": $schemaVersion, "$PROBE": "marked" } }""", XContentType.JSON)
+            .get()
+    }
+
+    private fun indexMappings(index: String): kotlin.collections.Map<String, Any> =
+        client().admin().indices().prepareGetMappings(index).get().mappings()[index]!!.sourceAsMap()!!
+
+    private fun mappingMeta(index: String): kotlin.collections.Map<*, *> = indexMappings(index)["_meta"] as kotlin.collections.Map<*, *>
+
     private fun createAndRunMonitor(sourceIndex: String, dataSources: DataSources) {
         val docQuery = DocLevelQuery(query = "test_field:\"us-west-2\"", name = "3", fields = listOf())
         val monitor = randomDocumentLevelMonitor(
@@ -6817,5 +6964,10 @@ class MonitorDataSourcesIT : AlertingSingleNodeTestCase() {
 
     private fun updateClusterSettings(settings: Settings) {
         client().admin().cluster().prepareUpdateSettings().setPersistentSettings(settings).get()
+    }
+
+    companion object {
+        private const val PROBE = "probe"
+        private val WORKFLOW_NAME_MAPPING = mapOf("type" to "keyword")
     }
 }

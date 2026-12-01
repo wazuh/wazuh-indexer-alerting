@@ -3332,6 +3332,39 @@ class DocumentMonitorRunnerIT : AlertingRestTestCase() {
         assertNotNull("A run did not index the deleted query", queryDocSeqNo(monitor, docQuery, testIndex))
     }
 
+    fun `test doc-level monitor runs match a query on a field the source index gains`() {
+        // Each node keeps the queries it indexed, and a REST call can reach any node.
+        if (isMultiNode) return
+        val testIndex = createTestIndex()
+        val docQuery = DocLevelQuery(query = "new_field:\"us-west-2\"", name = "3", fields = listOf())
+        val docLevelInput = DocLevelMonitorInput("description", listOf(testIndex), listOf(docQuery))
+        val trigger = randomDocumentLevelTrigger(condition = ALWAYS_RUN)
+        val monitor = createMonitor(
+            randomDocumentLevelMonitor(inputs = listOf(docLevelInput), triggers = listOf(trigger), enabled = false)
+        )
+
+        // The first run indexes the query, and the next one keeps it.
+        executeMonitor(monitor.id)
+        val indexed = queryDocSeqNo(monitor, docQuery, testIndex)
+        assertNotNull("The query is not in the query index", indexed)
+        executeMonitor(monitor.id)
+        assertEquals("A run indexed a query that had not changed", indexed, queryDocSeqNo(monitor, docQuery, testIndex))
+
+        // The source index gains the field of the query and a document with it. The monitor does not change.
+        client().makeRequest(
+            "PUT", "/$testIndex/_mapping",
+            StringEntity("""{ "properties": { "new_field": { "type": "keyword" } } }""", ContentType.APPLICATION_JSON)
+        )
+        val testTime = DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(ZonedDateTime.now().truncatedTo(MILLIS))
+        indexDoc(testIndex, "1", """{ "test_strict_date_time" : "$testTime", "new_field" : "us-west-2" }""")
+
+        val run = executeMonitor(monitor.id)
+        val afterGain = queryDocSeqNo(monitor, docQuery, testIndex)
+        assertNotNull("The query is not in the query index", afterGain)
+        assertNotEquals("A run did not index the query after the source index gained its field", indexed, afterGain)
+        assertEquals(listOf("1|$testIndex"), matchingDocs(run, docQuery))
+    }
+
     // Wazuh: wazuh/wazuh-indexer#2105
     fun `test doc-level monitor runs ignore and then delete the queries the monitor no longer lists`() {
         val testIndex = createTestIndex()
