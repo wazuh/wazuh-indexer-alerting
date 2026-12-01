@@ -232,7 +232,6 @@ class TransportDocLevelMonitorFanOutAction
         listener: ActionListener<DocLevelMonitorFanOutResponse>
     ) {
         try {
-            log.info("Starting fan_out for doc level monitor ${request.monitor.id}. ExecutionId: ${request.executionId}")
             val startTime = System.currentTimeMillis()
             val endTime = Instant.now().plusMillis(docLevelMonitorFanoutMaxDuration.millis())
             val monitor = request.monitor
@@ -389,8 +388,8 @@ class TransportDocLevelMonitorFanOutAction
                     constructErrorMessageFromTriggerResults(triggerResults = triggerResults),
                     coverageGapMessage
                 ).filter { it.isNotEmpty() }.joinToString(" | ")
-                log.info(errorMessage)
                 if (errorMessage.isNotEmpty()) {
+                    log.info(errorMessage)
                     alertService.upsertMonitorErrorAlert(
                         monitor = monitor,
                         errorMessage = errorMessage,
@@ -414,7 +413,7 @@ class TransportDocLevelMonitorFanOutAction
             )
             val completedTime = System.currentTimeMillis()
             val fanoutDuration = completedTime - startTime
-            log.info(
+            log.debug(
                 "Completed fan_out for doc level monitor ${request.monitor.id} in $fanoutDuration ms. ExecutionId: ${request.executionId}"
             )
         } catch (e: Exception) {

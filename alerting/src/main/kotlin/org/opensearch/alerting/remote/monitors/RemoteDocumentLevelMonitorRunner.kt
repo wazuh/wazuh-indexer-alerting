@@ -62,7 +62,7 @@ class RemoteDocumentLevelMonitorRunner : MonitorRunner() {
             skipIndex = isTempMonitor,
             workflowRunContext?.workflowMetadataId
         )
-        logger.info(monitorMetadata.lastRunContext.toMutableMap().toString())
+        logger.debug(monitorMetadata.lastRunContext.toMutableMap().toString())
         val lastRunContext = if (monitorMetadata.lastRunContext.isNullOrEmpty()) mutableMapOf()
         else monitorMetadata.lastRunContext.toMutableMap() as MutableMap<String, MutableMap<String, Any>>
         val updatedLastRunContext = lastRunContext.toMutableMap()
