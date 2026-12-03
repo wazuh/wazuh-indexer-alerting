@@ -17,12 +17,14 @@ import org.opensearch.cluster.metadata.IndexMetadata
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.xcontent.LoggingDeprecationHandler
+import org.opensearch.common.xcontent.XContentHelper
 import org.opensearch.common.xcontent.XContentType
 import org.opensearch.commons.alerting.util.IndexUtils
 import org.opensearch.core.action.ActionListener
 import org.opensearch.core.xcontent.NamedXContentRegistry
 import org.opensearch.core.xcontent.XContentParser
 import org.opensearch.transport.client.IndicesAdminClient
+import java.util.concurrent.ConcurrentHashMap
 
 class IndexUtils {
 
@@ -128,6 +130,44 @@ class IndexUtils {
             }
             return newVersion > oldVersion
         }
+
+        /** The mappings parsed by [shouldUpdateIndexMapping], without their `_meta`, by their JSON. */
+        private val parsedMappings = ConcurrentHashMap<String, Map<String, Any?>>()
+
+        /**
+         * Whether [mapping] has to be put on [index]. An index with an older schema version always gets it, and one with a
+         * newer schema version never does. At the same schema version, it gets it only when it does not hold every
+         * definition of [mapping] other than `_meta`, which catches a mapping changed without a schema version bump.
+         */
+        @JvmStatic
+        fun shouldUpdateIndexMapping(index: IndexMetadata, mapping: String): Boolean {
+            val indexMapping = index.mapping()?.sourceAsMap() ?: return true
+            val metaData = indexMapping[_META] as? Map<*, *>
+            val oldVersion = metaData?.get(SCHEMA_VERSION) as? Int ?: IndexUtils.NO_SCHEMA_VERSION
+            val newVersion = getSchemaVersion(mapping)
+            if (oldVersion != newVersion) return newVersion > oldVersion
+            val expected = parsedMappings.computeIfAbsent(mapping) {
+                XContentHelper.convertToMap(XContentType.JSON.xContent(), it, false) - _META
+            }
+            return !containsMapping(indexMapping, expected)
+        }
+
+        /**
+         * Whether [actual] holds every key of [expected] with the same value, ignoring the keys only [actual] has. Values
+         * other than objects and lists are compared as text, because a stored mapping keeps some booleans as strings.
+         */
+        private fun containsMapping(actual: Any?, expected: Any?): Boolean = when (expected) {
+            is Map<*, *> -> actual is Map<*, *> &&
+                expected.all { (key, value) -> actual.containsKey(key) && containsMapping(actual[key], value) }
+            is List<*> -> actual is List<*> && actual.size == expected.size &&
+                actual.zip(expected).all { (a, e) -> containsMapping(a, e) }
+            else -> actual?.toString() == expected?.toString()
+        }
+
+        /** The index [alias] writes to, or the first index that holds [alias] when it has no write index. */
+        @JvmStatic
+        fun getWriteIndexNameWithAlias(clusterState: ClusterState, alias: String): String =
+            getWriteIndex(alias, clusterState) ?: getIndexNameWithAlias(clusterState, alias)
 
         @JvmStatic
         fun updateIndexMapping(

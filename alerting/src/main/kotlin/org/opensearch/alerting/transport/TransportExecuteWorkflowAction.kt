@@ -72,7 +72,7 @@ class TransportExecuteWorkflowAction @Inject constructor(
                         workflow.schedule.getPeriodEndingAt(Instant.ofEpochMilli(execWorkflowRequest.requestEnd.millis))
                     }
                     try {
-                        log.info(
+                        log.debug(
                             "Executing workflow - id: ${workflow.id}, periodStart: $periodStart, periodEnd: $periodEnd, " +
                                 "dryrun: ${execWorkflowRequest.dryrun}"
                         )

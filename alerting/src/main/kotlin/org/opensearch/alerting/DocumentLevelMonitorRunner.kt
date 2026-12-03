@@ -276,7 +276,7 @@ open class DocumentLevelMonitorRunner : MonitorRunner() {
                     val nodeMap: Map<String, DiscoveryNode> = if (docLevelMonitorInput?.fanoutEnabled == true) {
                         getNodes(monitorCtx)
                     } else {
-                        logger.info("Fan-out is disabled for chained findings monitor ${monitor.id}")
+                        logger.debug("Fan-out is disabled for chained findings monitor ${monitor.id}")
                         mapOf(localNode.id to localNode)
                     }
 
