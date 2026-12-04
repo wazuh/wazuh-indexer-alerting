@@ -29,6 +29,7 @@ import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.unit.TimeValue
 import org.opensearch.common.xcontent.XContentHelper
 import org.opensearch.common.xcontent.json.JsonXContent
+import org.opensearch.commons.alerting.model.DataSources
 import org.opensearch.commons.alerting.model.DocLevelQuery
 import org.opensearch.core.action.ActionListener
 import org.opensearch.core.index.Index
@@ -415,6 +416,85 @@ class DocLevelMonitorQueriesTests : OpenSearchTestCase() {
         assertEquals(1, warnings(refusedNamed).size)
     }
 
+    fun `test subFieldNamesOf reads the sub-fields the query index mappings configure`() {
+        assertEquals(setOf("cased"), docLevelMonitorQueries.subFieldNamesOf(dataSources(CASE_INSENSITIVE_MAPPINGS)))
+        assertEquals(emptySet<String>(), docLevelMonitorQueries.subFieldNamesOf(dataSources(mapOf("text" to mapOf("analyzer" to "a")))))
+    }
+
+    fun `test subFieldReferencesIn gives the fields each sub-field is named on`() {
+        val queries = listOf(
+            DocLevelQuery("q1", "q1", emptyList(), "(process.name.cased: /Tool\\.exe/) AND (process.name: \"tool.exe\")", emptyList(), emptyList()),
+            DocLevelQuery("q2", "q2", emptyList(), "(NOT file.path.cased: *\\Temp\\*) AND (message: \"a.cased: b\")", emptyList(), emptyList())
+        )
+
+        assertEquals(
+            mapOf("process.name" to setOf("cased"), "file.path" to setOf("cased")),
+            docLevelMonitorQueries.subFieldReferencesIn(queries, setOf("cased"))
+        )
+        assertEquals(emptyMap<String, Set<String>>(), docLevelMonitorQueries.subFieldReferencesIn(queries, emptySet()))
+    }
+
+    fun `test subFieldMappings adds the named sub-fields with the field's type and ignore_above`() {
+        val keyword = mapOf("type" to "keyword", "ignore_above" to 4096)
+        val parameters = CASE_INSENSITIVE_MAPPINGS.getValue("keyword")
+
+        assertEquals(
+            mapOf("cased" to mapOf("type" to "keyword", "normalizer" to "rule_ws_normalizer", "ignore_above" to 4096)),
+            docLevelMonitorQueries.subFieldMappings(keyword, parameters, setOf("cased"))
+        )
+        // A field no query names with the sub-field indexes its value once.
+        assertNull(docLevelMonitorQueries.subFieldMappings(keyword, parameters, null))
+        // A sub-field the mappings do not configure adds nothing.
+        assertNull(docLevelMonitorQueries.subFieldMappings(keyword, parameters, setOf("other")))
+        // The multi-fields of the source mapping are kept.
+        val withFields = mapOf("type" to "match_only_text", "fields" to mapOf("raw" to mapOf("type" to "keyword")))
+        assertEquals(
+            mapOf("raw" to mapOf("type" to "keyword"), "cased" to mapOf("type" to "match_only_text", "analyzer" to "rule_analyzer")),
+            docLevelMonitorQueries.subFieldMappings(withFields, CASE_INSENSITIVE_MAPPINGS.getValue("match_only_text"), setOf("cased"))
+        )
+    }
+
+    fun `test fieldNamesIn reads a sub-field as its field`() {
+        val query = "(process.name.cased: /Tool/) AND (NOT user.name: \"x\")"
+
+        assertEquals(setOf("process.name", "user.name"), docLevelMonitorQueries.fieldNamesIn(query, setOf("cased")))
+        // Without the sub-field names, the name is read as written.
+        assertEquals(setOf("process.name.cased", "user.name"), docLevelMonitorQueries.fieldNamesIn(query))
+    }
+
+    fun `test transformAbsentFieldQuery rewrites the sub-field clauses of an unmapped field`() {
+        val query = "(user.name.cased: \"Admin\") AND (user.name: \"admin\") AND (host.user.name.cased: \"x\")"
+
+        val transformed = docLevelMonitorQueries.transformAbsentFieldQuery(query, listOf("user.name"), setOf("cased"))
+
+        assertEquals(
+            "($ABSENT_FIELD_SENTINEL: \"Admin\") AND ($ABSENT_FIELD_SENTINEL: \"admin\") AND (host.user.name.cased: \"x\")",
+            transformed
+        )
+    }
+
+    fun `test doIndexAllQueries renames the sub-field clauses with their field`() {
+        val query = DocLevelQuery(
+            "rule", "rule", emptyList(),
+            "(process.name.cased: /Tool\\.exe/) AND (process.name: \"tool.exe\") AND (NOT file.path.cased: \"C\")",
+            emptyList(), listOf("process.name", "file.path")
+        )
+
+        val indexed = indexAllQueries(
+            listOf(query),
+            mutableSetOf(Pair("process.name", "idx")),
+            setOf("cased")
+        )
+
+        assertEquals(
+            mapOf(
+                "rule_idx_mid" to "(process.name_idx_mid.cased: /Tool\\.exe/) AND (process.name_idx_mid: \"tool.exe\") " +
+                    "AND (NOT $ABSENT_FIELD_SENTINEL: \"C\")"
+            ),
+            indexed
+        )
+    }
+
     /** The parsed form of a mapping, as an index gives it. */
     private fun mapping(json: String): MutableMap<String, Any> = XContentHelper.convertToMap(JsonXContent.jsonXContent, json, false)
 
@@ -436,7 +516,11 @@ class DocLevelMonitorQueriesTests : OpenSearchTestCase() {
     }
 
     /** Runs doIndexAllQueries over source index `idx` and monitor `mid`, and gives the query indexed for each id. */
-    private fun indexAllQueries(queries: List<DocLevelQuery>, flattenPaths: MutableSet<Pair<String, String>>): Map<String, String> {
+    private fun indexAllQueries(
+        queries: List<DocLevelQuery>,
+        flattenPaths: MutableSet<Pair<String, String>>,
+        subFieldNames: Set<String> = emptySet()
+    ): Map<String, String> {
         val client = mock(Client::class.java)
         val requests = mutableListOf<BulkRequest>()
         doAnswer { invocation ->
@@ -447,7 +531,8 @@ class DocLevelMonitorQueriesTests : OpenSearchTestCase() {
 
         runBlocking {
             DocLevelMonitorQueries(client, mock(ClusterService::class.java)).doIndexAllQueries(
-                "query-index", "idx", "mid", queries, flattenPaths, emptySet(), RefreshPolicy.NONE, TimeValue.timeValueSeconds(1)
+                "query-index", "idx", "mid", queries, flattenPaths, emptySet(), RefreshPolicy.NONE, TimeValue.timeValueSeconds(1),
+                subFieldNames
             )
         }
 
@@ -458,7 +543,26 @@ class DocLevelMonitorQueriesTests : OpenSearchTestCase() {
         }
     }
 
+    /** Data sources of a detector with the given query index mappings. */
+    private fun dataSources(mappings: Map<String, Map<String, String>>) = DataSources(
+        queryIndex = ".opensearch-sap-test-detectors-queries",
+        findingsIndex = ".opensearch-sap-test-findings",
+        findingsIndexPattern = "<.opensearch-sap-test-findings-{now/d}-1>",
+        alertsIndex = ".opensearch-sap-test-alerts",
+        alertsHistoryIndex = ".opensearch-sap-test-alerts-history-write",
+        alertsHistoryIndexPattern = "<.opensearch-sap-test-alerts-history-{now/d}-1>",
+        queryIndexMappingsByType = mappings,
+        findingsEnabled = false
+    )
+
     companion object {
+        /** The query index mappings of a detector whose rules match whatever the case, with a case-preserving sub-field. */
+        private val CASE_INSENSITIVE_MAPPINGS = mapOf(
+            "text" to mapOf("analyzer" to "rule_ci_analyzer", "fields.cased.analyzer" to "rule_analyzer"),
+            "keyword" to mapOf("normalizer" to "rule_ci_normalizer", "fields.cased.normalizer" to "rule_ws_normalizer"),
+            "match_only_text" to mapOf("analyzer" to "rule_ci_analyzer", "fields.cased.analyzer" to "rule_analyzer")
+        )
+
         /** A query that names its field in its text only. */
         private val REGISTRY_QUERY = DocLevelQuery("registry", "registry", emptyList(), "registry.path:\"HKLM\"", emptyList(), emptyList())
 

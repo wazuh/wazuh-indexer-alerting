@@ -74,6 +74,8 @@ class DocLevelMonitorQueries(private val client: Client, private val clusterServ
         const val DYNAMIC = "dynamic"
         const val DYNAMIC_TEMPLATES = "dynamic_templates"
         const val INDEX_PATTERN_SUFFIX = "-000001"
+        const val FIELDS = "fields"
+        const val IGNORE_ABOVE = "ignore_above"
         const val QUERY_INDEX_BASE_FIELDS_COUNT = 9 // 4 fields we defined and 5 builtin additional metadata fields
 
         /**
@@ -329,8 +331,11 @@ class DocLevelMonitorQueries(private val client: Client, private val clusterServ
         val queryIndexResolver = QueryIndexWriteIndexResolver()
         // Wazuh: the query documents of this monitor, once every source index has been handled, to delete the others.
         val currentQueries = CurrentQueryDocs()
+        // Wazuh: the sub-fields the query index mappings configure, and the fields each one is named on.
+        val subFieldNames = subFieldNamesOf(monitor.dataSources)
+        val subFieldsByPath = subFieldReferencesIn(queries, subFieldNames)
         // Wazuh: the fields the queries name, to take the ones a source index only declares as mapped.
-        val fieldNames = queryFieldNamesOf(queries)
+        val fieldNames = queryFieldNamesOf(queries, subFieldNames)
 
         // Run through each backing index and apply appropriate mappings to query index
         indices.forEach { indexName ->
@@ -367,7 +372,7 @@ class DocLevelMonitorQueries(private val client: Client, private val clusterServ
             val updatedProperties = mutableMapOf<String, Any>()
             val allFlattenPaths = mutableSetOf<Pair<String, String>>()
             var sourceIndexFieldLimit = 0L
-            val conflictingFields = getAllConflictingFields(clusterState, concreteIndices, queries)
+            val conflictingFields = getAllConflictingFields(clusterState, concreteIndices, queries, subFieldNames)
 
             concreteIndices.forEach { concreteIndexName ->
                 if (clusterState.routingTable.hasIndex(concreteIndexName)) {
@@ -383,9 +388,10 @@ class DocLevelMonitorQueries(private val client: Client, private val clusterServ
                                 if (monitor.dataSources.queryIndexMappingsByType.isNotEmpty()) {
                                     val mappingsByType = monitor.dataSources.queryIndexMappingsByType
                                     if (props.containsKey("type") && mappingsByType.containsKey(props["type"]!!)) {
-                                        mappingsByType[props["type"]]?.entries?.forEach { iter: Map.Entry<String, String> ->
-                                            newProps[iter.key] = iter.value
-                                        }
+                                        val parameters = mappingsByType.getValue(props["type"] as String)
+                                        DataSources.fieldParameters(parameters).forEach { (key, value) -> newProps[key] = value }
+                                        // Wazuh: the sub-fields the queries name on this field, such as the case-preserving one.
+                                        subFieldMappings(props, parameters, subFieldsByPath[fullPath])?.let { newProps[FIELDS] = it }
                                     }
                                 }
 
@@ -434,7 +440,7 @@ class DocLevelMonitorQueries(private val client: Client, private val clusterServ
             // Wazuh: a scheduled run tells which queries are left on the sentinel, once while they are the same.
             if (reuseIndexedQueries) {
                 val mappedPaths = allFlattenPaths.mapTo(mutableSetOf()) { it.first }
-                undeclaredFieldsMessage(monitorId, indexName, updatedIndexName, queries, mappedPaths)?.let { log.info(it) }
+                undeclaredFieldsMessage(monitorId, indexName, updatedIndexName, queries, mappedPaths, subFieldNames)?.let { log.info(it) }
             }
 
             // Updates mappings of concrete queryIndex. This can rollover queryIndex if field mapping limit is reached.
@@ -458,7 +464,8 @@ class DocLevelMonitorQueries(private val client: Client, private val clusterServ
                     allFlattenPaths,
                     conflictingFields,
                     refreshPolicy,
-                    indexTimeout
+                    indexTimeout,
+                    subFieldNames
                 )
             }
             // Wazuh: remember what the queries were built from, only when every one of them was indexed.
@@ -614,7 +621,8 @@ class DocLevelMonitorQueries(private val client: Client, private val clusterServ
         flattenPaths: MutableSet<Pair<String, String>>,
         conflictingPaths: Set<String>,
         refreshPolicy: RefreshPolicy,
-        indexTimeout: TimeValue
+        indexTimeout: TimeValue,
+        subFieldNames: Set<String> = emptySet()
     ): IndexedQueryDocs? {
         val indexRequests = mutableListOf<IndexRequest>()
         val conflictingPathToConcreteIndices = mutableMapOf<String, MutableSet<String>>()
@@ -641,11 +649,11 @@ class DocLevelMonitorQueries(private val client: Client, private val clusterServ
             // Wazuh: the fields the absent-field rewrite below checks. A query without field names, such
             // as a Security Analytics rule that also matches a keyword in any field, still names fields
             // in its text (wazuh/wazuh-indexer-plugins#1747). Read from the query before any rename.
-            val fieldNames = fieldNamesOf(it)
+            val fieldNames = fieldNamesOf(it, subFieldNames)
             conflictingPaths.forEach { conflictingPath ->
                 if (query.contains(conflictingPath)) {
                     query = transformExistsQuery(query, conflictingPath, "<index>", monitorId)
-                    query = query.replace("$conflictingPath:", "${conflictingPath}_<index>_$monitorId:")
+                    query = renameField(query, conflictingPath, "${conflictingPath}_<index>_$monitorId", subFieldNames)
                     filteredConcreteIndices.addAll(conflictingPathToConcreteIndices[conflictingPath]!!)
                 }
             }
@@ -674,10 +682,10 @@ class DocLevelMonitorQueries(private val client: Client, private val clusterServ
             flattenPaths.forEach { fieldPath ->
                 if (!conflictingPaths.contains(fieldPath.first)) {
                     query = transformExistsQuery(query, fieldPath.first, sourceIndex, monitorId)
-                    query = query.replace("${fieldPath.first}:", "${fieldPath.first}_${sourceIndex}_$monitorId:")
+                    query = renameField(query, fieldPath.first, "${fieldPath.first}_${sourceIndex}_$monitorId", subFieldNames)
                 }
             }
-            query = transformAbsentFieldQuery(query, undeclaredFieldsOf(it.queryFieldNames, mappedPaths))
+            query = transformAbsentFieldQuery(query, undeclaredFieldsOf(it.queryFieldNames, mappedPaths), subFieldNames)
             val indexRequest = IndexRequest(concreteQueryIndex)
                 .id(it.id + "_$monitorId")
                 .source(
@@ -764,21 +772,93 @@ class DocLevelMonitorQueries(private val client: Client, private val clusterServ
      * is true. If the source index maps the field later, its mapping version changes and the queries are
      * indexed again, renamed like any mapped field.
      */
-    internal fun transformAbsentFieldQuery(query: String, absentFields: Collection<String>): String {
+    internal fun transformAbsentFieldQuery(
+        query: String,
+        absentFields: Collection<String>,
+        subFieldNames: Set<String> = emptySet()
+    ): String {
         if (absentFields.isEmpty()) return query
         // Read `_exists_: field` as a single token, the same way transformExistsQuery does.
         var transformed = query.replace("_exists_: ", "_exists_:")
         absentFields.forEach { field ->
-            transformed = transformed.replace(valueClauseOf(field), ABSENT_FIELD_SENTINEL)
+            transformed = transformed.replace(valueClauseOf(field, subFieldNames), ABSENT_FIELD_SENTINEL)
             transformed = transformed.replace(existsClauseOf(field), ABSENT_FIELD_SENTINEL)
         }
         return transformed
     }
 
     // Only whole field names in a field position, so that neither the `name` of `user.name` nor a
-    // `user.name` inside a matched value is rewritten.
-    private fun valueClauseOf(field: String) = Regex("(?<![\\w.])${Regex.escape(field)}(?=:)")
+    // `user.name` inside a matched value is rewritten. Wazuh: a clause over a sub-field of the field
+    // (`field.<sub>:`) is a clause over the field, so it goes with it.
+    private fun valueClauseOf(field: String, subFieldNames: Set<String> = emptySet()) =
+        Regex("(?<![\\w.])${Regex.escape(field)}${subFieldSuffixPattern(subFieldNames)}(?=:)")
     private fun existsClauseOf(field: String) = Regex("(?<=_exists_:)${Regex.escape(field)}(?![\\w.])")
+
+    /** Wazuh: an optional `.<sub>` for one of [subFieldNames], as a regular expression. */
+    private fun subFieldSuffixPattern(subFieldNames: Set<String>): String =
+        if (subFieldNames.isEmpty()) "" else subFieldNames.joinToString("|", "(?:\\.(?:", "))?") { Regex.escape(it) }
+
+    /**
+     * Wazuh: renames the clauses over [field] in [query] to [newName], and the clauses over its sub-fields to the
+     * same sub-fields of [newName]: `field:` and `field.<sub>:`.
+     */
+    private fun renameField(query: String, field: String, newName: String, subFieldNames: Set<String>): String {
+        var renamed = query.replace("$field:", "$newName:")
+        subFieldNames.forEach { sub -> renamed = renamed.replace("$field.$sub:", "$newName.$sub:") }
+        return renamed
+    }
+
+    /** Wazuh: the names of the sub-fields that the query index mappings of [dataSources] configure. */
+    internal fun subFieldNamesOf(dataSources: DataSources): Set<String> =
+        dataSources.queryIndexMappingsByType.values.flatMapTo(sortedSetOf()) { DataSources.subFieldParameters(it).keys }
+
+    /**
+     * Wazuh: the sub-fields that [queries] name, by the path of the field they belong to: `a.b.cased:` names the
+     * `cased` sub-field of `a.b`. Only these fields get the sub-field in the query index, so a monitor whose rules
+     * never ask for one indexes each value once.
+     */
+    internal fun subFieldReferencesIn(queries: List<DocLevelQuery>, subFieldNames: Set<String>): Map<String, Set<String>> {
+        if (subFieldNames.isEmpty()) return emptyMap()
+        val references = mutableMapOf<String, MutableSet<String>>()
+        queries.forEach { query ->
+            val masked = query.query.replace(QUERY_LITERAL, " ")
+            FIELD_BEFORE_COLON.findAll(masked).forEach { match ->
+                val name = match.groupValues[1]
+                subFieldNames.firstOrNull { name.endsWith(".$it") }?.let { sub ->
+                    references.getOrPut(name.removeSuffix(".$sub")) { sortedSetOf() }.add(sub)
+                }
+            }
+        }
+        return references
+    }
+
+    /**
+     * Wazuh: the `fields` of a query index field whose source mapping is [props], with the sub-fields of
+     * [referenced] that [parameters] configure, or null when it adds none.
+     *
+     * A sub-field has the type of the field and the parameters configured for it. It keeps the field's
+     * `ignore_above`, so both forms index the same values.
+     */
+    @Suppress("UNCHECKED_CAST")
+    internal fun subFieldMappings(
+        props: Map<String, Any>,
+        parameters: Map<String, String>,
+        referenced: Set<String>?
+    ): MutableMap<String, Any>? {
+        if (referenced.isNullOrEmpty()) return null
+        val configured = DataSources.subFieldParameters(parameters)
+        val fields = (props[FIELDS] as? Map<String, Any>)?.toMutableMap() ?: mutableMapOf()
+        var added = false
+        referenced.forEach { sub ->
+            val subParameters = configured[sub] ?: return@forEach
+            val mapping = mutableMapOf<String, Any>(TYPE to props.getValue(TYPE))
+            mapping.putAll(subParameters)
+            props[IGNORE_ABOVE]?.let { mapping[IGNORE_ABOVE] = it }
+            fields[sub] = mapping
+            added = true
+        }
+        return if (added) fields else null
+    }
 
     /**
      * Gives the field names a `query_string` query refers to: the names before a `:` and the names after
@@ -787,21 +867,26 @@ class DocLevelMonitorQueries(private val client: Client, private val clusterServ
      * Quoted values, regular expressions and escaped characters are skipped, so a `:` inside a matched
      * value is not read as a field. A term with no field, such as `"DataError"`, names none.
      */
-    internal fun fieldNamesIn(query: String): Set<String> {
+    internal fun fieldNamesIn(query: String, subFieldNames: Set<String> = emptySet()): Set<String> {
         val masked = query.replace(QUERY_LITERAL, " ").replace("_exists_: ", "_exists_:")
         val names = mutableSetOf<String>()
-        FIELD_BEFORE_COLON.findAll(masked).forEach { names.add(it.groupValues[1]) }
+        // Wazuh: a sub-field (`field.<sub>`) names its field.
+        FIELD_BEFORE_COLON.findAll(masked).forEach { match ->
+            val name = match.groupValues[1]
+            names.add(subFieldNames.firstOrNull { name.endsWith(".$it") }?.let { name.removeSuffix(".$it") } ?: name)
+        }
         EXISTS_FIELD.findAll(masked).forEach { names.add(it.groupValues[1]) }
         names.remove("_exists_")
         return names
     }
 
     /** Wazuh: the fields [query] refers to: its field names, or the names in its text when it carries none. */
-    private fun fieldNamesOf(query: DocLevelQuery): List<String> = query.queryFieldNames.ifEmpty { fieldNamesIn(query.query).toList() }
+    private fun fieldNamesOf(query: DocLevelQuery, subFieldNames: Set<String> = emptySet()): List<String> =
+        query.queryFieldNames.ifEmpty { fieldNamesIn(query.query, subFieldNames).toList() }
 
     /** Wazuh: the fields [queries] refer to, without the metadata fields, which no index maps. */
-    fun queryFieldNamesOf(queries: List<DocLevelQuery>): Set<String> =
-        queries.flatMapTo(mutableSetOf()) { fieldNamesOf(it) }.apply { removeAll(METADATA_FIELDS) }
+    fun queryFieldNamesOf(queries: List<DocLevelQuery>, subFieldNames: Set<String> = emptySet()): Set<String> =
+        queries.flatMapTo(mutableSetOf()) { fieldNamesOf(it, subFieldNames) }.apply { removeAll(METADATA_FIELDS) }
 
     /** Wazuh: the ones of [fieldNames] that [transformAbsentFieldQuery] points at the sentinel, given the mapped paths. */
     private fun undeclaredFieldsOf(fieldNames: Collection<String>, mappedPaths: Set<String>): List<String> =
@@ -908,13 +993,14 @@ class DocLevelMonitorQueries(private val client: Client, private val clusterServ
         sourceIndex: String,
         sourceIndexKey: String,
         queries: List<DocLevelQuery>,
-        mappedPaths: Set<String>
+        mappedPaths: Set<String>,
+        subFieldNames: Set<String> = emptySet()
     ): String? {
         val undeclared = queries.associate { query ->
             // The field names of a query can be the ones of the whole monitor: only those it has a clause over count.
             val text = query.query.replace("_exists_: ", "_exists_:")
-            query.id to undeclaredFieldsOf(fieldNamesOf(query), mappedPaths)
-                .filter { valueClauseOf(it).containsMatchIn(text) || existsClauseOf(it).containsMatchIn(text) }
+            query.id to undeclaredFieldsOf(fieldNamesOf(query, subFieldNames), mappedPaths)
+                .filter { valueClauseOf(it, subFieldNames).containsMatchIn(text) || existsClauseOf(it).containsMatchIn(text) }
                 .sorted()
         }.filterValues { it.isNotEmpty() }
         if (!indexedQueries.undeclaredFieldsChanged(monitorId, sourceIndexKey, undeclared) || undeclared.isEmpty()) return null
@@ -1129,9 +1215,14 @@ class DocLevelMonitorQueries(private val client: Client, private val clusterServ
      * [indexDocLevelQueries]: the queries and the documents are renamed from this set, so both have to read
      * the same mappings. A single index has nothing to conflict with, so its mapping is not read.
      */
-    fun getAllConflictingFields(clusterState: ClusterState, concreteIndices: List<String>, queries: List<DocLevelQuery>): Set<String> {
+    fun getAllConflictingFields(
+        clusterState: ClusterState,
+        concreteIndices: List<String>,
+        queries: List<DocLevelQuery>,
+        subFieldNames: Set<String> = emptySet()
+    ): Set<String> {
         if (concreteIndices.size < 2) return emptySet()
-        val fieldNames = queryFieldNamesOf(queries)
+        val fieldNames = queryFieldNamesOf(queries, subFieldNames)
         val conflictingFields = mutableSetOf<String>()
         val allFlattenPaths = mutableMapOf<String, MutableMap<String, Any>>()
         concreteIndices.forEach { concreteIndexName ->
