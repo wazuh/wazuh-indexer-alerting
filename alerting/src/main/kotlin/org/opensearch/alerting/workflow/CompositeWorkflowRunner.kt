@@ -79,7 +79,12 @@ object CompositeWorkflowRunner : WorkflowRunner() {
         try {
             monitors = monitorCtx.workflowService!!.getMonitorsById(delegates.map { it.monitorId }, delegates.size)
         } catch (e: Exception) {
-            logger.error("Failed getting workflow delegates. Error: ${e.message}", e)
+            if (isNodeUnavailableFailure(e)) {
+                // The node is shutting down or a peer has gone away: the run is abandoned, not failed.
+                logger.debug("Skipped getting delegates for workflow ${workflow.id}: node is closing", e)
+            } else {
+                logger.error("Failed getting workflow delegates. Error: ${e.message}", e)
+            }
             return WorkflowRunResult(
                 workflow.id,
                 workflow.name,
@@ -87,7 +92,7 @@ object CompositeWorkflowRunner : WorkflowRunner() {
                 workflowExecutionStartTime,
                 Instant.now(),
                 executionId,
-                AlertingException.wrap(e)
+                wrapKeepingNodeUnavailableCause(e)
             )
         }
         // Validate the monitors size

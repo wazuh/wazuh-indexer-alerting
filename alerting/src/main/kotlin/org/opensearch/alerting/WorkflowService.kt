@@ -13,6 +13,8 @@ import org.opensearch.action.admin.indices.refresh.RefreshRequest
 import org.opensearch.action.search.SearchRequest
 import org.opensearch.action.search.SearchResponse
 import org.opensearch.alerting.opensearchapi.suspendUntil
+import org.opensearch.alerting.util.isNodeUnavailableFailure
+import org.opensearch.alerting.util.wrapKeepingNodeUnavailableCause
 import org.opensearch.common.xcontent.LoggingDeprecationHandler
 import org.opensearch.common.xcontent.XContentType
 import org.opensearch.commons.alerting.model.Finding
@@ -121,8 +123,12 @@ class WorkflowService(
             val searchResponse: SearchResponse = client.suspendUntil { client.search(searchRequest, it) }
             return parseMonitors(searchResponse)
         } catch (e: Exception) {
-            log.error("Error getting monitors: ${e.message}", e)
-            throw AlertingException.wrap(e)
+            if (isNodeUnavailableFailure(e)) {
+                log.debug("Skipped getting monitors: node is closing", e)
+            } else {
+                log.error("Error getting monitors: ${e.message}", e)
+            }
+            throw wrapKeepingNodeUnavailableCause(e)
         }
     }
 
