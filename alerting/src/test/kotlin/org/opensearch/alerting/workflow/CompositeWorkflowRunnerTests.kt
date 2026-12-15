@@ -177,6 +177,28 @@ class CompositeWorkflowRunnerTests : OpenSearchTestCase() {
         assertNull(result.error)
     }
 
+    fun `test node closing while the workflow metadata is read stays recognisable for the callers of the run`() {
+        val thrown = expectThrows(Exception::class.java) {
+            runWorkflowFailing(
+                FailingRequest.METADATA_GET,
+                SendRequestTransportException(node(), "indices:data/read/get[s]", NodeClosedException(node()))
+            )
+        }
+
+        assertTrue(thrown.toString(), isNodeUnavailableFailure(thrown))
+    }
+
+    fun `test any other failure while the workflow metadata is read is not taken for a node closing`() {
+        val thrown = expectThrows(Exception::class.java) {
+            runWorkflowFailing(
+                FailingRequest.METADATA_GET,
+                SendRequestTransportException(node(), "indices:data/read/get[s]", IllegalStateException("boom"))
+            )
+        }
+
+        assertFalse(thrown.toString(), isNodeUnavailableFailure(thrown))
+    }
+
     private fun assertSkippedAsNodeClosing(events: List<CapturedEvent>) {
         assertEquals(emptyList<CapturedEvent>(), events.filter { it.level == Level.ERROR })
         // The line proves the run reached the block's catch, and that the catch took the shutdown branch.
