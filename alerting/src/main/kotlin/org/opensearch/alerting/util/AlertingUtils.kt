@@ -392,13 +392,18 @@ fun isNodeUnavailableFailure(e: Exception): Boolean {
  *
  * `wrap()` records only the class name and message of the exception it is given. A shutdown seen through a
  * transport hop arrives as a `RemoteTransportException` whose message is just the node, address and action, so
- * wrapping it as is loses the `NodeClosedException` for every caller above. For such a failure the transport
- * wrapper is unwrapped first; any other failure is converted exactly as `wrap()` would.
+ * wrapping it as is loses the `NodeClosedException` for every caller above. A shutdown that fails every shard of a
+ * search is lost the same way: the search says only "all shards failed" and carries the first shard failure as its
+ * cause. For such a failure the transport wrapper or the search is unwrapped first; any other failure is converted
+ * exactly as `wrap()` would.
  */
 fun wrapKeepingNodeUnavailableCause(e: Exception): OpenSearchException {
     val cause = ExceptionsHelper.unwrapCause(e)
+    val shardCause = (e as? SearchPhaseExecutionException)?.cause
     return if (cause !== e && cause is Exception && isNodeUnavailableFailure(cause)) {
         AlertingException.wrap(cause)
+    } else if (shardCause is Exception && isNodeUnavailableFailure(shardCause)) {
+        wrapKeepingNodeUnavailableCause(shardCause)
     } else {
         AlertingException.wrap(e)
     }
