@@ -15,9 +15,12 @@ import org.mockito.Mockito.`when`
 import org.mockito.invocation.InvocationOnMock
 import org.opensearch.Version
 import org.opensearch.action.admin.indices.exists.indices.IndicesExistsResponse
+import org.opensearch.action.admin.indices.refresh.RefreshResponse
 import org.opensearch.action.get.GetResponse
+import org.opensearch.action.search.SearchPhaseExecutionException
 import org.opensearch.action.search.SearchRequest
 import org.opensearch.action.search.SearchResponse
+import org.opensearch.action.search.ShardSearchFailure
 import org.opensearch.alerting.AlertService
 import org.opensearch.alerting.InputService
 import org.opensearch.alerting.MonitorRunnerExecutionContext
@@ -67,11 +70,13 @@ import org.opensearch.transport.client.IndicesAdminClient
 import java.time.Instant
 
 /**
- * Runs a whole workflow on the real alerting services, its delegate monitor succeeding, and fails the block that loads
- * the current chained alerts and runs the chained alert triggers: only a node shutdown is logged below ERROR there.
+ * Runs a whole workflow on the real alerting services, its delegate monitors succeeding, and fails one request of the
+ * run: the read of the workflow metadata, the search for the delegate monitors, the search for the findings a chained
+ * delegate runs on, the search for the alerts the delegates generated in this execution, or the first alerts index
+ * request of the block that runs the chained alert triggers. A node shutdown must stay out of the ERROR lines of the
+ * run and recognisable for its callers, and any other failure must not be taken for one.
  *
- * Only the client is fake. The failure reaches the runner the way it does on a node: through the listener of the
- * request the block's first call, the alert index setup, sends.
+ * Only the client is fake. The failure reaches the run the way it does on a node: through the listener of the request.
  */
 class CompositeWorkflowRunnerTests : OpenSearchTestCase() {
 
@@ -116,6 +121,84 @@ class CompositeWorkflowRunnerTests : OpenSearchTestCase() {
         assertFalse(isNodeUnavailableFailure(result.error!!))
     }
 
+    fun `test node closing while the delegate monitors are loaded is not logged as an error`() {
+        val (result, events) = runWorkflowFailing(FailingRequest.MONITORS_SEARCH, shutdownSearchFailure())
+
+        assertEquals(emptyList<CapturedEvent>(), events.filter { it.level == Level.ERROR })
+        assertLogged(events, Level.DEBUG, SERVICE_LOGGER, "Skipped getting monitors: node is closing")
+        assertLogged(events, Level.DEBUG, RUNNER_LOGGER, "Skipped getting delegates for workflow $WORKFLOW_ID: node is closing")
+        assertTrue(isNodeUnavailableFailure(result.error!!))
+    }
+
+    fun `test any other failure while the delegate monitors are loaded is still logged as an error`() {
+        val (result, events) = runWorkflowFailing(FailingRequest.MONITORS_SEARCH, otherSearchFailure())
+
+        assertLogged(events, Level.ERROR, SERVICE_LOGGER, "Error getting monitors: all shards failed")
+        assertLogged(events, Level.ERROR, RUNNER_LOGGER, "Failed getting workflow delegates. Error: all shards failed")
+        assertTrue(events.toString(), events.none { it.message.startsWith("Skipped") })
+        assertFalse(isNodeUnavailableFailure(result.error!!))
+    }
+
+    fun `test node closing while the chained findings are loaded is not logged as an error`() {
+        val (result, events) = runWorkflowFailing(FailingRequest.FINDINGS_SEARCH, shutdownSearchFailure(), chained = true)
+
+        assertEquals(emptyList<CapturedEvent>(), events.filter { it.level == Level.ERROR })
+        assertLogged(
+            events, Level.DEBUG, SERVICE_LOGGER, "Skipped getting finding doc ids for execution ${result.executionId}: node is closing"
+        )
+        assertLogged(events, Level.DEBUG, RUNNER_LOGGER, "Skipped getting chained findings for workflow $WORKFLOW_ID: node is closing")
+        assertTrue(isNodeUnavailableFailure(result.error!!))
+    }
+
+    fun `test any other failure while the chained findings are loaded is still logged as an error`() {
+        val (result, events) = runWorkflowFailing(FailingRequest.FINDINGS_SEARCH, otherSearchFailure(), chained = true)
+
+        assertLogged(events, Level.ERROR, SERVICE_LOGGER, "Error getting finding doc ids: all shards failed")
+        assertLogged(
+            events, Level.ERROR, RUNNER_LOGGER, "Failed to execute workflow due to failure in chained findings.  Error: all shards failed"
+        )
+        assertTrue(events.toString(), events.none { it.message.startsWith("Skipped") })
+        assertFalse(isNodeUnavailableFailure(result.error!!))
+    }
+
+    fun `test node closing while the alerts of the current execution are fetched is not logged as an error`() {
+        val (result, events) = runWorkflowFailing(FailingRequest.EXECUTION_ALERTS_SEARCH, shutdownSearchFailure())
+
+        assertSkippedAsNodeClosing(events)
+        assertTrue(isNodeUnavailableFailure(result.error!!))
+    }
+
+    fun `test any other failure while the alerts of the current execution are fetched is still logged as an error`() {
+        val (result, events) = runWorkflowFailing(FailingRequest.EXECUTION_ALERTS_SEARCH, otherSearchFailure())
+
+        val expected = "failed to get alerts generated by delegate monitors in current execution ${result.executionId}"
+        assertEquals(listOf(CapturedEvent(RUNNER_LOGGER, Level.ERROR, expected)), events.filter { it.level == Level.ERROR })
+        assertTrue(events.toString(), events.none { it.message.startsWith("Skipped") })
+        assertNull(result.error)
+    }
+
+    fun `test node closing while the workflow metadata is read stays recognisable for the callers of the run`() {
+        val thrown = expectThrows(Exception::class.java) {
+            runWorkflowFailing(
+                FailingRequest.METADATA_GET,
+                SendRequestTransportException(node(), "indices:data/read/get[s]", NodeClosedException(node()))
+            )
+        }
+
+        assertTrue(thrown.toString(), isNodeUnavailableFailure(thrown))
+    }
+
+    fun `test any other failure while the workflow metadata is read is not taken for a node closing`() {
+        val thrown = expectThrows(Exception::class.java) {
+            runWorkflowFailing(
+                FailingRequest.METADATA_GET,
+                SendRequestTransportException(node(), "indices:data/read/get[s]", IllegalStateException("boom"))
+            )
+        }
+
+        assertFalse(thrown.toString(), isNodeUnavailableFailure(thrown))
+    }
+
     private fun assertSkippedAsNodeClosing(events: List<CapturedEvent>) {
         assertEquals(emptyList<CapturedEvent>(), events.filter { it.level == Level.ERROR })
         // The line proves the run reached the block's catch, and that the catch took the shutdown branch.
@@ -128,16 +211,71 @@ class CompositeWorkflowRunnerTests : OpenSearchTestCase() {
         )
     }
 
-    private data class CapturedEvent(val loggerName: String, val level: Level, val message: String)
+    private fun assertLogged(events: List<CapturedEvent>, level: Level, loggerName: String, message: String) =
+        assertTrue(events.toString(), CapturedEvent(loggerName, level, message) in events)
 
     /**
-     * Runs a workflow with one query-level delegate monitor that succeeds. Once the workflow's current alerts are loaded,
-     * the next request for the alerts index -- sent by the first call of the chained alerts block -- fails with [failure]:
-     * the check for the index, or, when [alertsIndexMissing], the request that creates it.
-     * Gives the run result and every event the runner and `AlertingException.wrap()` logged.
+     * A search on a closing node, as the transport service and the search build it: every shard request is refused, and
+     * the search says only "all shards failed", with the first refusal as its cause.
+     */
+    private fun shutdownSearchFailure() = SearchPhaseExecutionException(
+        "query",
+        "all shards failed",
+        arrayOf(
+            ShardSearchFailure(
+                SendRequestTransportException(node(), "indices:data/read/search[phase/query]", NodeClosedException(node())),
+                null
+            )
+        )
+    )
+
+    /** A search that fails on every shard for any other reason. */
+    private fun otherSearchFailure() = SearchPhaseExecutionException(
+        "query",
+        "all shards failed",
+        arrayOf(ShardSearchFailure(IllegalStateException("boom"), null))
+    )
+
+    private data class CapturedEvent(val loggerName: String, val level: Level, val message: String)
+
+    /** The request of the workflow run that [runWorkflowFailing] fails. */
+    private enum class FailingRequest {
+        /** The read of the workflow metadata, the first request of the run. */
+        METADATA_GET,
+
+        /** The search of the scheduled jobs index for the delegate monitors. */
+        MONITORS_SEARCH,
+
+        /** The search of the findings index for the findings a chained delegate runs on. */
+        FINDINGS_SEARCH,
+
+        /** The search for the alerts the delegate monitors generated in this execution. */
+        EXECUTION_ALERTS_SEARCH,
+
+        /** The first request for the alerts index once the workflow's current alerts are loaded. */
+        ALERTS_INDEX_AFTER_WORKFLOW_ALERTS
+    }
+
+    /**
+     * Once the workflow's current alerts are loaded, the next request for the alerts index -- sent by the first call of
+     * the chained alerts block -- fails with [failure]: the check for the index, or, when [alertsIndexMissing], the
+     * request that creates it.
      */
     private fun runWorkflowFailingChainedAlertsWith(
         failure: Exception,
+        alertsIndexMissing: Boolean = false
+    ): Pair<WorkflowRunResult, List<CapturedEvent>> =
+        runWorkflowFailing(FailingRequest.ALERTS_INDEX_AFTER_WORKFLOW_ALERTS, failure, alertsIndexMissing = alertsIndexMissing)
+
+    /**
+     * Runs a workflow whose query-level delegate monitors succeed, and fails its [failing] request with [failure]. With
+     * [chained], the workflow has a second delegate monitor that runs on the findings of the first.
+     * Gives the run result and every event the runner, `WorkflowService` and `AlertingException.wrap()` logged.
+     */
+    private fun runWorkflowFailing(
+        failing: FailingRequest,
+        failure: Exception,
+        chained: Boolean = false,
         alertsIndexMissing: Boolean = false
     ): Pair<WorkflowRunResult, List<CapturedEvent>> {
         // An alerts index of its own, as Security Analytics gives its detectors: its setup sends a request every run.
@@ -146,18 +284,24 @@ class CompositeWorkflowRunnerTests : OpenSearchTestCase() {
             alertsHistoryIndex = "$ALERTS_INDEX-history",
             alertsHistoryIndexPattern = "<$ALERTS_INDEX-history-{now/d}-1>"
         )
-        val monitor = randomQueryLevelMonitor(inputs = emptyList(), triggers = emptyList())
-            .copy(id = "monitor-id", dataSources = dataSources)
-        val workflow = randomWorkflow(id = WORKFLOW_ID, monitorIds = listOf(monitor.id))
+        // randomWorkflow() chains every delegate after the first on the findings of the one before it.
+        val monitors = (if (chained) listOf("monitor-id", "chained-monitor-id") else listOf("monitor-id")).map {
+            randomQueryLevelMonitor(inputs = emptyList(), triggers = emptyList()).copy(id = it, dataSources = dataSources)
+        }
+        val workflow = randomWorkflow(id = WORKFLOW_ID, monitorIds = monitors.map { it.id })
         var workflowAlertsLoaded = false
 
         val indicesClient = mock(IndicesAdminClient::class.java) { invocation ->
+            val alertsIndexFailing = failing == FailingRequest.ALERTS_INDEX_AFTER_WORKFLOW_ALERTS && workflowAlertsLoaded
             when {
-                invocation.arguments.size != 2 || !workflowAlertsLoaded ->
-                    if (invocation.method.name == "exists") invocation.respond(IndicesExistsResponse(true)) else null
-                invocation.method.name == "exists" ->
-                    if (alertsIndexMissing) invocation.respond(IndicesExistsResponse(false)) else invocation.fail(failure)
-                invocation.method.name == "create" -> invocation.fail(failure)
+                invocation.arguments.size != 2 -> null
+                invocation.method.name == "exists" -> when {
+                    !alertsIndexFailing -> invocation.respond(IndicesExistsResponse(true))
+                    alertsIndexMissing -> invocation.respond(IndicesExistsResponse(false))
+                    else -> invocation.fail(failure)
+                }
+                invocation.method.name == "create" && alertsIndexFailing -> invocation.fail(failure)
+                invocation.method.name == "refresh" -> invocation.respond(mock(RefreshResponse::class.java))
                 else -> null
             }
         }
@@ -166,12 +310,27 @@ class CompositeWorkflowRunnerTests : OpenSearchTestCase() {
             when {
                 invocation.method.name == "admin" -> adminClient
                 invocation.arguments.size != 2 -> null
-                // No workflow metadata stored yet.
-                invocation.method.name == "get" -> invocation.respond(mock(GetResponse::class.java))
+                // Unless it is the request that fails, the read finds no workflow metadata stored yet.
+                invocation.method.name == "get" ->
+                    if (failing == FailingRequest.METADATA_GET) {
+                        invocation.fail(failure)
+                    } else {
+                        invocation.respond(mock(GetResponse::class.java))
+                    }
                 invocation.method.name == "search" -> {
                     val request = invocation.getArgument<SearchRequest>(0)
                     if (request.isWorkflowAlertsSearch()) workflowAlertsLoaded = true
-                    invocation.respond(searchResponse(if (ScheduledJob.SCHEDULED_JOBS_INDEX in request.indices()) monitor else null))
+                    val searched = when {
+                        ScheduledJob.SCHEDULED_JOBS_INDEX in request.indices() -> FailingRequest.MONITORS_SEARCH
+                        dataSources.findingsIndex in request.indices() -> FailingRequest.FINDINGS_SEARCH
+                        request.isExecutionAlertsSearch() -> FailingRequest.EXECUTION_ALERTS_SEARCH
+                        else -> null
+                    }
+                    if (searched == failing) {
+                        invocation.fail(failure)
+                    } else {
+                        invocation.respond(searchResponse(if (searched == FailingRequest.MONITORS_SEARCH) monitors else emptyList()))
+                    }
                 }
                 else -> null
             }
@@ -194,7 +353,7 @@ class CompositeWorkflowRunnerTests : OpenSearchTestCase() {
         val threadContext = ThreadContext(settings)
         val threadPool = mock(ThreadPool::class.java) { if (it.method.name == "getThreadContext") threadContext else null }
         val clusterService = ClusterServiceUtils.createClusterService(threadPool, node(), ClusterSettings(settings, settingSet))
-        // The monitor has no inputs nor triggers, so parsing it from the scheduled jobs index needs nothing else.
+        // The monitors have no inputs nor triggers, so parsing them from the scheduled jobs index needs nothing else.
         val registry = NamedXContentRegistry(listOf(Monitor.XCONTENT_REGISTRY))
         WorkflowMetadataService.initialize(client, clusterService, registry, settings)
         val alertIndices = AlertIndices(settings, client, threadPool, clusterService)
@@ -214,7 +373,11 @@ class CompositeWorkflowRunnerTests : OpenSearchTestCase() {
         )
 
         val events = mutableListOf<CapturedEvent>()
-        val loggers = listOf(LogManager.getLogger(CompositeWorkflowRunner::class.java), LogManager.getLogger(AlertingException::class.java))
+        val loggers = listOf(
+            LogManager.getLogger(CompositeWorkflowRunner::class.java),
+            LogManager.getLogger(WorkflowService::class.java),
+            LogManager.getLogger(AlertingException::class.java)
+        )
         val previousLevels = loggers.map { it.level }
         loggers.forEach { Loggers.setLevel(it, Level.DEBUG) }
         try {
@@ -232,8 +395,10 @@ class CompositeWorkflowRunnerTests : OpenSearchTestCase() {
                     )
                 }
             }
-            // The delegate monitor and the workflow's alerts loaded, so the failure came from the chained alerts block.
-            assertTrue("the workflow's current alerts were never loaded: $events", workflowAlertsLoaded)
+            if (failing == FailingRequest.EXECUTION_ALERTS_SEARCH || failing == FailingRequest.ALERTS_INDEX_AFTER_WORKFLOW_ALERTS) {
+                // The delegate monitors and the workflow's alerts loaded, so the failure came from the chained alerts block.
+                assertTrue("the workflow's current alerts were never loaded: $events", workflowAlertsLoaded)
+            }
             return result to events
         } finally {
             loggers.zip(previousLevels).forEach { (logger, level) -> Loggers.setLevel(logger, level) }
@@ -247,11 +412,17 @@ class CompositeWorkflowRunnerTests : OpenSearchTestCase() {
             it is TermQueryBuilder && it.fieldName() == Alert.MONITOR_ID_FIELD && it.value() == ""
         } == true
 
-    /** A search response with [monitor] as its only hit, as the scheduled jobs index gives it, or no hit. */
-    private fun searchResponse(monitor: Monitor?): SearchResponse {
-        val hits = listOfNotNull(monitor).map {
-            val source = it.toXContentWithUser(XContentFactory.jsonBuilder(), ToXContent.MapParams(mapOf("with_type" to "true")))
-            SearchHit(0, it.id, emptyMap(), emptyMap()).sourceRef(BytesReference.bytes(source)).also { hit -> hit.version(1L) }
+    /** The search `fetchAlertsGeneratedInCurrentExecution()` sends: it matches the alerts by the execution id of the run. */
+    private fun SearchRequest.isExecutionAlertsSearch(): Boolean =
+        (source()?.query() as? BoolQueryBuilder)?.must()?.any {
+            it is TermQueryBuilder && it.fieldName() == Alert.EXECUTION_ID_FIELD
+        } == true
+
+    /** A search response with [monitors] as its hits, each with its own id, as the scheduled jobs index gives them. */
+    private fun searchResponse(monitors: List<Monitor>): SearchResponse {
+        val hits = monitors.mapIndexed { docId, monitor ->
+            val source = monitor.toXContentWithUser(XContentFactory.jsonBuilder(), ToXContent.MapParams(mapOf("with_type" to "true")))
+            SearchHit(docId, monitor.id, emptyMap(), emptyMap()).sourceRef(BytesReference.bytes(source)).also { hit -> hit.version(1L) }
         }
         val response = mock(SearchResponse::class.java)
         `when`(response.status()).thenReturn(RestStatus.OK)
@@ -275,5 +446,6 @@ class CompositeWorkflowRunnerTests : OpenSearchTestCase() {
         private const val WORKFLOW_ID = "workflow-id"
         private const val ALERTS_INDEX = ".opensearch-sap-test-alerts"
         private val RUNNER_LOGGER = CompositeWorkflowRunner::class.java.name
+        private val SERVICE_LOGGER = WorkflowService::class.java.name
     }
 }

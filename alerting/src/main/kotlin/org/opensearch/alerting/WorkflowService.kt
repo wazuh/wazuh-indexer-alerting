@@ -13,6 +13,8 @@ import org.opensearch.action.admin.indices.refresh.RefreshRequest
 import org.opensearch.action.search.SearchRequest
 import org.opensearch.action.search.SearchResponse
 import org.opensearch.alerting.opensearchapi.suspendUntil
+import org.opensearch.alerting.util.isNodeUnavailableFailure
+import org.opensearch.alerting.util.wrapKeepingNodeUnavailableCause
 import org.opensearch.common.xcontent.LoggingDeprecationHandler
 import org.opensearch.common.xcontent.XContentType
 import org.opensearch.commons.alerting.model.Finding
@@ -92,8 +94,12 @@ class WorkflowService(
             }
             return Pair(indexToRelatedDocIdsMap, findings.map { it.id })
         } catch (t: Exception) {
-            log.error("Error getting finding doc ids: ${t.message}", t)
-            throw AlertingException.wrap(t)
+            if (isNodeUnavailableFailure(t)) {
+                log.debug("Skipped getting finding doc ids for execution $workflowExecutionId: node is closing", t)
+            } else {
+                log.error("Error getting finding doc ids: ${t.message}", t)
+            }
+            throw wrapKeepingNodeUnavailableCause(t)
         }
     }
 
@@ -121,8 +127,12 @@ class WorkflowService(
             val searchResponse: SearchResponse = client.suspendUntil { client.search(searchRequest, it) }
             return parseMonitors(searchResponse)
         } catch (e: Exception) {
-            log.error("Error getting monitors: ${e.message}", e)
-            throw AlertingException.wrap(e)
+            if (isNodeUnavailableFailure(e)) {
+                log.debug("Skipped getting monitors: node is closing", e)
+            } else {
+                log.error("Error getting monitors: ${e.message}", e)
+            }
+            throw wrapKeepingNodeUnavailableCause(e)
         }
     }
 

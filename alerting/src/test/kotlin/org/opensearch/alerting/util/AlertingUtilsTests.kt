@@ -369,6 +369,39 @@ class AlertingUtilsTests : OpenSearchTestCase() {
         assertSame(converted, wrapKeepingNodeUnavailableCause(converted))
     }
 
+    fun `test node closed exception that failed every shard of a search survives wrapKeepingNodeUnavailableCause`() {
+        // A search on a closing node fails this way: every shard request is refused, and the search says only
+        // "all shards failed", which is all plain wrap() records.
+        val failed = SearchPhaseExecutionException(
+            "query",
+            "all shards failed",
+            arrayOf(
+                ShardSearchFailure(
+                    SendRequestTransportException(node(), "indices:data/read/search[phase/query]", NodeClosedException(node())),
+                    null
+                )
+            )
+        )
+        assertTrue(isNodeUnavailableFailure(failed))
+        assertFalse(isNodeUnavailableFailure(AlertingException.wrap(failed)))
+
+        assertTrue(isNodeUnavailableFailure(wrapKeepingNodeUnavailableCause(failed)))
+    }
+
+    fun `test wrapKeepingNodeUnavailableCause converts any other search failure as wrap does`() {
+        val failed = SearchPhaseExecutionException(
+            "query",
+            "all shards failed",
+            arrayOf(ShardSearchFailure(IllegalStateException("boom"), null))
+        )
+
+        val converted = wrapKeepingNodeUnavailableCause(failed)
+
+        assertEquals(AlertingException.wrap(failed).message, converted.message)
+        assertEquals(AlertingException.wrap(failed).cause?.message, converted.cause?.message)
+        assertFalse(isNodeUnavailableFailure(converted))
+    }
+
     /**
      * The shape a search cancelled by `SearchBackpressureService` reaches the doc-level monitor in: the
      * per-shard causes carry the cancellation, the top-level message is only "all shards failed", and

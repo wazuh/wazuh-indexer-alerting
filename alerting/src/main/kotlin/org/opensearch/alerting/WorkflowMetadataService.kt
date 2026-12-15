@@ -21,6 +21,7 @@ import org.opensearch.action.support.WriteRequest
 import org.opensearch.alerting.opensearchapi.suspendUntil
 import org.opensearch.alerting.settings.AlertingSettings
 import org.opensearch.alerting.util.isNodeUnavailableFailure
+import org.opensearch.alerting.util.wrapKeepingNodeUnavailableCause
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.settings.Settings
 import org.opensearch.common.unit.TimeValue
@@ -160,7 +161,7 @@ object WorkflowMetadataService :
             if (e.message?.contains("no such index") == true) {
                 return null
             } else {
-                throw AlertingException.wrap(e)
+                throw wrapKeepingNodeUnavailableCause(e)
             }
         }
     }
