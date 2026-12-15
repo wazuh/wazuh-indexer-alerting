@@ -94,8 +94,12 @@ class WorkflowService(
             }
             return Pair(indexToRelatedDocIdsMap, findings.map { it.id })
         } catch (t: Exception) {
-            log.error("Error getting finding doc ids: ${t.message}", t)
-            throw AlertingException.wrap(t)
+            if (isNodeUnavailableFailure(t)) {
+                log.debug("Skipped getting finding doc ids for execution $workflowExecutionId: node is closing", t)
+            } else {
+                log.error("Error getting finding doc ids: ${t.message}", t)
+            }
+            throw wrapKeepingNodeUnavailableCause(t)
         }
     }
 

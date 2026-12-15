@@ -127,10 +127,15 @@ object CompositeWorkflowRunner : WorkflowRunner() {
                 try {
                     indexToDocIdsWithFindings = monitorCtx.workflowService!!.getFindingDocIdsByExecutionId(chainedMonitors, executionId)
                 } catch (e: Exception) {
-                    logger.error("Failed to execute workflow due to failure in chained findings.  Error: ${e.message}", e)
+                    if (isNodeUnavailableFailure(e)) {
+                        // The node is shutting down or a peer has gone away: the run is abandoned, not failed.
+                        logger.debug("Skipped getting chained findings for workflow ${workflow.id}: node is closing", e)
+                    } else {
+                        logger.error("Failed to execute workflow due to failure in chained findings.  Error: ${e.message}", e)
+                    }
                     return WorkflowRunResult(
                         workflow.id, workflow.name, emptyList(), workflowExecutionStartTime, Instant.now(), executionId,
-                        AlertingException.wrap(e)
+                        wrapKeepingNodeUnavailableCause(e)
                     )
                 }
             }

@@ -139,6 +139,28 @@ class CompositeWorkflowRunnerTests : OpenSearchTestCase() {
         assertFalse(isNodeUnavailableFailure(result.error!!))
     }
 
+    fun `test node closing while the chained findings are loaded is not logged as an error`() {
+        val (result, events) = runWorkflowFailing(FailingRequest.FINDINGS_SEARCH, shutdownSearchFailure(), chained = true)
+
+        assertEquals(emptyList<CapturedEvent>(), events.filter { it.level == Level.ERROR })
+        assertLogged(
+            events, Level.DEBUG, SERVICE_LOGGER, "Skipped getting finding doc ids for execution ${result.executionId}: node is closing"
+        )
+        assertLogged(events, Level.DEBUG, RUNNER_LOGGER, "Skipped getting chained findings for workflow $WORKFLOW_ID: node is closing")
+        assertTrue(isNodeUnavailableFailure(result.error!!))
+    }
+
+    fun `test any other failure while the chained findings are loaded is still logged as an error`() {
+        val (result, events) = runWorkflowFailing(FailingRequest.FINDINGS_SEARCH, otherSearchFailure(), chained = true)
+
+        assertLogged(events, Level.ERROR, SERVICE_LOGGER, "Error getting finding doc ids: all shards failed")
+        assertLogged(
+            events, Level.ERROR, RUNNER_LOGGER, "Failed to execute workflow due to failure in chained findings.  Error: all shards failed"
+        )
+        assertTrue(events.toString(), events.none { it.message.startsWith("Skipped") })
+        assertFalse(isNodeUnavailableFailure(result.error!!))
+    }
+
     private fun assertSkippedAsNodeClosing(events: List<CapturedEvent>) {
         assertEquals(emptyList<CapturedEvent>(), events.filter { it.level == Level.ERROR })
         // The line proves the run reached the block's catch, and that the catch took the shutdown branch.
