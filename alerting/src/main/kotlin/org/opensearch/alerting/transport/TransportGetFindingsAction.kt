@@ -14,6 +14,7 @@ import org.apache.lucene.search.join.ScoreMode
 import org.opensearch.action.ActionRequest
 import org.opensearch.action.get.MultiGetRequest
 import org.opensearch.action.get.MultiGetResponse
+import org.opensearch.action.search.SearchPhaseExecutionException
 import org.opensearch.action.search.SearchRequest
 import org.opensearch.action.search.SearchResponse
 import org.opensearch.action.support.ActionFilters
@@ -56,6 +57,15 @@ import org.opensearch.transport.client.Client
 
 private val log = LogManager.getLogger(TransportGetFindingsSearchAction::class.java)
 private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO)
+
+/**
+ * A findings search whose search phase failed with a client error (for example a result window over the limit or
+ * an unknown sort field) is passed on as it is, so the caller gets its 4xx status and the shard reasons, as the
+ * alerts search and the search API do (wazuh/wazuh-indexer-security-analytics#430). Anything else, 5xx included,
+ * is wrapped as before.
+ */
+internal fun findingsSearchFailure(t: Exception): Exception =
+    if (t is SearchPhaseExecutionException && t.status().status in 400..499) t else AlertingException.wrap(t)
 
 class TransportGetFindingsSearchAction @Inject constructor(
     transportService: TransportService,
@@ -141,7 +151,7 @@ class TransportGetFindingsSearchAction @Inject constructor(
                 } catch (t: AlertingException) {
                     actionListener.onFailure(t)
                 } catch (t: Exception) {
-                    actionListener.onFailure(AlertingException.wrap(t))
+                    actionListener.onFailure(findingsSearchFailure(t))
                 }
             }
         }
