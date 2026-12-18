@@ -101,6 +101,7 @@ private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO)
 private const val MAX_MONITORS_LOCK_ID = "max-monitors-limit"
 private const val MAX_MONITORS_LOCK_ACQUIRE_RETRIES = 20
 private const val MAX_MONITORS_LOCK_ACQUIRE_RETRY_BACKOFF_MILLIS = 100L
+private const val DEFAULT_MONITOR_OWNER = "alerting"
 
 class TransportIndexMonitorAction @Inject constructor(
     transportService: TransportService,
@@ -141,6 +142,11 @@ class TransportIndexMonitorAction @Inject constructor(
             ?: recreateObject(request, namedWriteableRegistry) {
                 IndexMonitorRequest(it)
             }
+
+        // The max monitors count leaves out the monitors owned by Security Analytics, so only internal callers choose the owner.
+        if (!transformedRequest.internalCaller) {
+            transformedRequest.monitor = transformedRequest.monitor.copy(owner = DEFAULT_MONITOR_OWNER)
+        }
 
         val user = readUserFromThreadContext(client)
 

@@ -219,26 +219,28 @@ abstract class AlertingSingleNodeTestCase : OpenSearchSingleNodeTestCase() {
         fail("alias doesn't exists, but it should")
     }
 
-    protected fun createMonitor(monitor: Monitor): IndexMonitorResponse? {
+    protected fun createMonitor(monitor: Monitor, internalCaller: Boolean = false): IndexMonitorResponse? {
         val request = IndexMonitorRequest(
             monitorId = Monitor.NO_ID,
             seqNo = SequenceNumbers.UNASSIGNED_SEQ_NO,
             primaryTerm = SequenceNumbers.UNASSIGNED_PRIMARY_TERM,
             refreshPolicy = WriteRequest.RefreshPolicy.parse("true"),
             method = RestRequest.Method.POST,
-            monitor = monitor
+            monitor = monitor,
+            internalCaller = internalCaller
         )
         return client().execute(AlertingActions.INDEX_MONITOR_ACTION_TYPE, request).actionGet()
     }
 
-    protected fun updateMonitor(monitor: Monitor, monitorId: String): IndexMonitorResponse? {
+    protected fun updateMonitor(monitor: Monitor, monitorId: String, internalCaller: Boolean = false): IndexMonitorResponse? {
         val request = IndexMonitorRequest(
             monitorId = monitorId,
             seqNo = SequenceNumbers.UNASSIGNED_SEQ_NO,
             primaryTerm = SequenceNumbers.UNASSIGNED_PRIMARY_TERM,
             refreshPolicy = WriteRequest.RefreshPolicy.parse("true"),
             method = RestRequest.Method.PUT,
-            monitor = monitor
+            monitor = monitor,
+            internalCaller = internalCaller
         )
         return client().execute(AlertingActions.INDEX_MONITOR_ACTION_TYPE, request).actionGet()
     }
