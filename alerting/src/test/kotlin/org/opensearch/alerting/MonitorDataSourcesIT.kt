@@ -6779,6 +6779,21 @@ class MonitorDataSourcesIT : AlertingSingleNodeTestCase() {
         assertAutoExpandReplicas(clusterMetadata(), listOf(LockService.LOCK_INDEX_NAME))
     }
 
+    fun `test owner set by an internal caller is kept and not counted toward max monitors`() {
+        updateClusterSettings(Settings.builder().put(AlertingSettings.ALERTING_MAX_MONITORS.key, 1).build())
+        try {
+            val internalMonitor = createMonitor(randomQueryLevelMonitor().copy(owner = "security_analytics"), internalCaller = true)!!
+            assertEquals("Unexpected owner", "security_analytics", internalMonitor.monitor.owner)
+            assertEquals("Unexpected stored owner", "security_analytics", getMonitorResponse(internalMonitor.id).monitor!!.owner)
+
+            createMonitor(randomQueryLevelMonitor())
+            val e = expectThrows(Exception::class.java) { createMonitor(randomQueryLevelMonitor()) }
+            assertTrue("Unexpected error: ${e.message}", e.message!!.contains("allowed monitors [1]"))
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(AlertingSettings.ALERTING_MAX_MONITORS.key).build())
+        }
+    }
+
     private fun createAndRunMonitor(sourceIndex: String, dataSources: DataSources) {
         val docQuery = DocLevelQuery(query = "test_field:\"us-west-2\"", name = "3", fields = listOf())
         val monitor = randomDocumentLevelMonitor(
