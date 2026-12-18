@@ -1790,7 +1790,8 @@ class MonitorDataSourcesIT : AlertingSingleNodeTestCase() {
                     findingsIndex = customFindingsIndex
                 )
             ),
-            monitorId
+            monitorId,
+            internalCaller = true
         )
         Assert.assertNotNull(updateMonitorResponse)
         Assert.assertEquals(updateMonitorResponse!!.monitor.owner, "security_analytics_plugin")
@@ -2048,7 +2049,7 @@ class MonitorDataSourcesIT : AlertingSingleNodeTestCase() {
             dataSources = DataSources(alertsIndex = customAlertsIndex),
             owner = "owner"
         )
-        val monitorResponse = createMonitor(monitor)
+        val monitorResponse = createMonitor(monitor, internalCaller = true)
         val testTime = DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(ZonedDateTime.now().truncatedTo(MILLIS))
         val testDoc = """{
             "message" : "This is an error from IAD region",
@@ -6792,6 +6793,13 @@ class MonitorDataSourcesIT : AlertingSingleNodeTestCase() {
         } finally {
             updateClusterSettings(Settings.builder().putNull(AlertingSettings.ALERTING_MAX_MONITORS.key).build())
         }
+    }
+
+    fun `test owner set by a caller that is not internal is reset`() {
+        val response = createMonitor(randomQueryLevelMonitor().copy(owner = "security_analytics"))!!
+
+        assertEquals("Unexpected owner", "alerting", response.monitor.owner)
+        assertEquals("Unexpected stored owner", "alerting", getMonitorResponse(response.id).monitor!!.owner)
     }
 
     private fun createAndRunMonitor(sourceIndex: String, dataSources: DataSources) {

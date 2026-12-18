@@ -1153,6 +1153,42 @@ class MonitorRestApiIT : AlertingRestTestCase() {
         }
     }
 
+    @Throws(Exception::class)
+    fun `test owner in the request body does not bypass the max number of monitors`() {
+        client().updateSettings(AlertingSettings.ALERTING_MAX_MONITORS.key, "1")
+
+        createMonitor(randomQueryLevelMonitor().copy(owner = "security_analytics"), refresh = true)
+        try {
+            createMonitor(randomQueryLevelMonitor().copy(owner = "security_analytics"), refresh = true)
+            fail("Request should be rejected as there are too many monitors.")
+        } catch (e: ResponseException) {
+            assertEquals("Unexpected status", RestStatus.BAD_REQUEST, e.response.restStatus())
+        }
+    }
+
+    fun `test owner in the request body is not stored on create`() {
+        val monitor = createMonitor(randomQueryLevelMonitor().copy(owner = "security_analytics"), refresh = true)
+
+        assertEquals("Unexpected owner", "alerting", monitor.owner)
+        assertEquals("Monitor missing from search", 1, searchMonitors().hits.hits.size)
+    }
+
+    @Throws(Exception::class)
+    fun `test owner in the request body is not stored on update`() {
+        client().updateSettings(AlertingSettings.ALERTING_MAX_MONITORS.key, "1")
+        val monitor = createRandomMonitor(refresh = true)
+
+        val updatedMonitor = updateMonitor(monitor.copy(owner = "security_analytics"), refresh = true)
+
+        assertEquals("Unexpected owner", "alerting", updatedMonitor.owner)
+        try {
+            createRandomMonitor(refresh = true)
+            fail("Request should be rejected as there are too many monitors.")
+        } catch (e: ResponseException) {
+            assertEquals("Unexpected status", RestStatus.BAD_REQUEST, e.response.restStatus())
+        }
+    }
+
     fun `test monitor specific metric`() {
         // Enable the Monitor plugin.
         enableScheduledJob()
