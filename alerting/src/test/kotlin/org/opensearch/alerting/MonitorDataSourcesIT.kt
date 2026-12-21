@@ -1790,7 +1790,8 @@ class MonitorDataSourcesIT : AlertingSingleNodeTestCase() {
                     findingsIndex = customFindingsIndex
                 )
             ),
-            monitorId
+            monitorId,
+            internalCaller = true
         )
         Assert.assertNotNull(updateMonitorResponse)
         Assert.assertEquals(updateMonitorResponse!!.monitor.owner, "security_analytics_plugin")
@@ -2048,7 +2049,7 @@ class MonitorDataSourcesIT : AlertingSingleNodeTestCase() {
             dataSources = DataSources(alertsIndex = customAlertsIndex),
             owner = "owner"
         )
-        val monitorResponse = createMonitor(monitor)
+        val monitorResponse = createMonitor(monitor, internalCaller = true)
         val testTime = DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(ZonedDateTime.now().truncatedTo(MILLIS))
         val testDoc = """{
             "message" : "This is an error from IAD region",
@@ -6777,6 +6778,28 @@ class MonitorDataSourcesIT : AlertingSingleNodeTestCase() {
         lock.actionGet(TimeValue.timeValueSeconds(30))
 
         assertAutoExpandReplicas(clusterMetadata(), listOf(LockService.LOCK_INDEX_NAME))
+    }
+
+    fun `test owner set by an internal caller is kept and not counted toward max monitors`() {
+        updateClusterSettings(Settings.builder().put(AlertingSettings.ALERTING_MAX_MONITORS.key, 1).build())
+        try {
+            val internalMonitor = createMonitor(randomQueryLevelMonitor().copy(owner = "security_analytics"), internalCaller = true)!!
+            assertEquals("Unexpected owner", "security_analytics", internalMonitor.monitor.owner)
+            assertEquals("Unexpected stored owner", "security_analytics", getMonitorResponse(internalMonitor.id).monitor!!.owner)
+
+            createMonitor(randomQueryLevelMonitor())
+            val e = expectThrows(Exception::class.java) { createMonitor(randomQueryLevelMonitor()) }
+            assertTrue("Unexpected error: ${e.message}", e.message!!.contains("allowed monitors [1]"))
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(AlertingSettings.ALERTING_MAX_MONITORS.key).build())
+        }
+    }
+
+    fun `test owner set by a caller that is not internal is reset`() {
+        val response = createMonitor(randomQueryLevelMonitor().copy(owner = "security_analytics"))!!
+
+        assertEquals("Unexpected owner", "alerting", response.monitor.owner)
+        assertEquals("Unexpected stored owner", "alerting", getMonitorResponse(response.id).monitor!!.owner)
     }
 
     private fun createAndRunMonitor(sourceIndex: String, dataSources: DataSources) {
