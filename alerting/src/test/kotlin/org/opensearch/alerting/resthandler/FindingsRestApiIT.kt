@@ -6,11 +6,15 @@
 package org.opensearch.alerting.resthandler
 
 import org.opensearch.alerting.ALWAYS_RUN
+import org.opensearch.alerting.AlertingPlugin
 import org.opensearch.alerting.AlertingRestTestCase
+import org.opensearch.alerting.makeRequest
 import org.opensearch.alerting.randomDocumentLevelMonitor
 import org.opensearch.alerting.randomDocumentLevelTrigger
+import org.opensearch.client.ResponseException
 import org.opensearch.commons.alerting.model.DocLevelMonitorInput
 import org.opensearch.commons.alerting.model.DocLevelQuery
+import org.opensearch.core.rest.RestStatus
 import org.opensearch.test.junit.annotations.TestLogging
 
 @TestLogging("level:DEBUG", reason = "Debug for tests.")
@@ -233,5 +237,53 @@ class FindingsRestApiIT : AlertingRestTestCase() {
         assertTrue(response.findings[0].documents[1].found)
         assertEquals(testDoc, response.findings[0].documents[0].document)
         assertEquals(testDoc2, response.findings[0].documents[1].document)
+    }
+
+    fun `test search findings with a result window over the limit returns 400`() {
+        createFindingsIndexWithOneFinding()
+        assertSearchFindingsBadRequest(mapOf("size" to "10001"), "Result window is too large")
+        assertSearchFindingsBadRequest(mapOf("startIndex" to "10000", "size" to "1"), "Result window is too large")
+    }
+
+    fun `test search findings sorted by an unknown field returns 400`() {
+        createFindingsIndexWithOneFinding()
+        assertSearchFindingsBadRequest(
+            mapOf("sortString" to "no_such_field"),
+            "No mapping found for [no_such_field] in order to sort on"
+        )
+    }
+
+    fun `test search findings with an invalid missing value for the sort field returns 400`() {
+        createFindingsIndexWithOneFinding()
+        assertSearchFindingsBadRequest(mapOf("sortString" to "timestamp", "missing" to "abc"), "For input string: \"abc\"")
+    }
+
+    /** Creates the findings index with its mapping, as a monitor run does, and indexes one finding in it. */
+    private fun createFindingsIndexWithOneFinding() {
+        val testIndex = createTestIndex()
+        val docQuery = DocLevelQuery(query = "test_field:\"us-west-2\"", name = "3", fields = listOf())
+        val docLevelInput = DocLevelMonitorInput("description", listOf(testIndex), listOf(docQuery))
+        val trigger = randomDocumentLevelTrigger(condition = ALWAYS_RUN)
+        val monitor = createMonitor(randomDocumentLevelMonitor(inputs = listOf(docLevelInput), triggers = listOf(trigger)))
+        executeMonitor(monitor.id, mapOf(Pair("dryrun", "true")))
+        createFinding(matchingDocIds = listOf("someId"))
+    }
+
+    /**
+     * Asserts that the findings search answers 400 with the search phase failure itself, not a wrapped one, and that
+     * the first root cause names the shard error.
+     */
+    private fun assertSearchFindingsBadRequest(params: Map<String, String>, expectedReason: String) {
+        try {
+            client().makeRequest("GET", "${AlertingPlugin.FINDING_BASE_URI}/_search", params)
+            fail("Expected 400 for $params")
+        } catch (e: ResponseException) {
+            assertEquals("Status for $params", RestStatus.BAD_REQUEST, e.response.restStatus())
+            val error = entityAsMap(e.response)["error"] as Map<String, Any>
+            assertEquals("Type for $params", "search_phase_execution_exception", error["type"])
+            val rootCause = (error["root_cause"] as List<Map<String, Any>>)[0]
+            val reason = rootCause["reason"] as String
+            assertTrue("Reason for $params: $reason", reason.contains(expectedReason))
+        }
     }
 }
