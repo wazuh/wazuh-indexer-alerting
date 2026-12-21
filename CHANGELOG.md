@@ -1,4 +1,4 @@
-## [v5.0.1]
+## [v5.0.4]
 
 ### Added
 
@@ -19,7 +19,6 @@
 
 | Issue | Comment |
 |-------|---------|
-| [#430](https://github.com/wazuh/wazuh-indexer-security-analytics/issues/430) | Fix the findings search answering 500 instead of 400 when the search fails for a client error, such as a result window over the limit or an unknown sort field |
-| [#1902](https://github.com/wazuh/wazuh-indexer-plugins/issues/1902) | Fix the monitor limit (`plugins.alerting.monitor.max_monitors`) being bypassed by setting `owner` in the monitor request body |
 
 ## Prior versions
+- [v5.0.0](https://github.com/wazuh/wazuh-indexer-alerting/blob/v5.0.0/CHANGELOG.md)
