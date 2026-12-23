@@ -5,6 +5,7 @@
 
 package org.opensearch.alerting.core
 
+import org.apache.logging.log4j.Level
 import org.apache.logging.log4j.LogManager
 import org.opensearch.action.bulk.BackoffPolicy
 import org.opensearch.action.search.SearchRequest
@@ -333,7 +334,7 @@ class JobSweeper(
                     client.search(jobSearchRequest).actionGet(requestTimeout)
                 }
             } catch (e: Exception) {
-                logger.error("Aborting sweep of shard $shardId, will retry on next sweep cycle.", e)
+                logger.log(NodeShutdown.levelFor(Level.ERROR), "Aborting sweep of shard $shardId, will retry on next sweep cycle.", e)
                 return
             }
             if (response.status() != RestStatus.OK) {

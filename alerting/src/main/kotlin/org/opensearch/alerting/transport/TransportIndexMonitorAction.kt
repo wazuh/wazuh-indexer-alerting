@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.apache.logging.log4j.Level
 import org.apache.logging.log4j.LogManager
 import org.opensearch.ExceptionsHelper
 import org.opensearch.OpenSearchException
@@ -31,6 +32,7 @@ import org.opensearch.action.support.HandledTransportAction
 import org.opensearch.action.support.WriteRequest.RefreshPolicy
 import org.opensearch.action.support.clustermanager.AcknowledgedResponse
 import org.opensearch.alerting.MonitorMetadataService
+import org.opensearch.alerting.core.NodeShutdown
 import org.opensearch.alerting.core.ScheduledJobIndices
 import org.opensearch.alerting.core.lock.LockModel
 import org.opensearch.alerting.core.lock.LockService
@@ -608,7 +610,10 @@ class TransportIndexMonitorAction @Inject constructor(
                     }
                     metadata = monitorMetadata
                 } catch (t: Exception) {
-                    log.error("failed to create metadata for monitor ${indexResponse.id}. deleting monitor")
+                    log.log(
+                        NodeShutdown.levelFor(Level.ERROR),
+                        "failed to create metadata for monitor ${indexResponse.id}. deleting monitor"
+                    )
                     cleanupMonitorAfterPartialFailure(request.monitor, indexResponse)
                     throw t
                 }
@@ -634,7 +639,11 @@ class TransportIndexMonitorAction @Inject constructor(
                         resetRunContext = false
                     )
                 } catch (t: Exception) {
-                    log.error("failed to index doc level queries monitor ${indexResponse.id}. deleting monitor", t)
+                    log.log(
+                        NodeShutdown.levelFor(Level.ERROR),
+                        "failed to index doc level queries monitor ${indexResponse.id}. deleting monitor",
+                        t
+                    )
                     cleanupMonitorAfterPartialFailure(request.monitor, indexResponse)
                     throw t
                 }
@@ -662,7 +671,11 @@ class TransportIndexMonitorAction @Inject constructor(
                         "Monitor id : ${indexMonitorResponse.id}"
                 )
             } catch (e: Exception) {
-                log.error("Failed to clean up monitor after monitor creation request partial failure", e)
+                log.log(
+                    NodeShutdown.levelFor(Level.ERROR),
+                    "Failed to clean up monitor after monitor creation request partial failure",
+                    e
+                )
             }
         }
 

@@ -8,6 +8,7 @@ package org.opensearch.alerting.transport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import org.apache.logging.log4j.Level
 import org.apache.logging.log4j.LogManager
 import org.opensearch.OpenSearchStatusException
 import org.opensearch.action.ActionRequest
@@ -16,6 +17,7 @@ import org.opensearch.action.get.GetResponse
 import org.opensearch.action.support.ActionFilters
 import org.opensearch.action.support.HandledTransportAction
 import org.opensearch.action.support.WriteRequest.RefreshPolicy
+import org.opensearch.alerting.core.NodeShutdown
 import org.opensearch.alerting.opensearchapi.suspendUntil
 import org.opensearch.alerting.service.DeleteMonitorService
 import org.opensearch.alerting.settings.AlertingSettings
@@ -110,7 +112,7 @@ class TransportDeleteMonitorAction @Inject constructor(
                     )
                 }
             } catch (t: Exception) {
-                log.error("Failed to delete monitor $monitorId", t)
+                log.log(NodeShutdown.levelFor(Level.ERROR), "Failed to delete monitor $monitorId", t)
                 actionListener.onFailure(AlertingException.wrap(t))
             }
         }
