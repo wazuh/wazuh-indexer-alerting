@@ -8,6 +8,7 @@ package org.opensearch.alerting.transport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import org.apache.logging.log4j.Level
 import org.apache.logging.log4j.LogManager
 import org.opensearch.ExceptionsHelper
 import org.opensearch.OpenSearchException
@@ -30,6 +31,7 @@ import org.opensearch.action.support.clustermanager.AcknowledgedResponse
 import org.opensearch.alerting.MonitorMetadataService
 import org.opensearch.alerting.MonitorRunnerService.monitorCtx
 import org.opensearch.alerting.WorkflowMetadataService
+import org.opensearch.alerting.core.NodeShutdown
 import org.opensearch.alerting.core.ScheduledJobIndices
 import org.opensearch.alerting.opensearchapi.InjectorContextElement
 import org.opensearch.alerting.opensearchapi.addFilter
@@ -443,7 +445,7 @@ class TransportIndexWorkflowAction @Inject constructor(
                     )
                 )
             } catch (t: Exception) {
-                log.error("Failed to index workflow", t)
+                log.log(NodeShutdown.levelFor(Level.ERROR), "Failed to index workflow", t)
                 actionListener.onFailure(AlertingException.wrap(t))
             }
         }
